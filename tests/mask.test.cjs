@@ -91,6 +91,26 @@ test("unpacked extension: create, edit, drag and remove independent masks", asyn
     assert.equal(await edit.isVisible(), false);
     await mask.click();
     assert.equal(await field("color").inputValue(), "#d95823");
+    const center = async (corner) => {
+      const box = await mask.locator(`[data-corner="${corner}"]`).boundingBox();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    };
+    const [anchorX, anchorY] = await center("sw");
+    const [handleX, handleY] = await center("ne");
+    const [dx, dy] = await mask.evaluate((el) => {
+      const delta = new DOMMatrixReadOnly(getComputedStyle(el).transform)
+        .transformPoint(new DOMPoint(22, -16));
+      return [delta.x, delta.y];
+    });
+    await page.mouse.move(handleX, handleY);
+    await page.mouse.down();
+    await page.mouse.move(handleX + dx, handleY + dy, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await field("width").inputValue(), "302");
+    assert.equal(await field("height").inputValue(), "176");
+    const [newAnchorX, newAnchorY] = await center("sw");
+    assert.ok(Math.abs(anchorX - newAnchorX) < 1.5);
+    assert.ok(Math.abs(anchorY - newAnchorY) < 1.5);
     await pick();
     await add.click();
     assert.equal(await masks.count(), 2);
