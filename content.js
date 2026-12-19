@@ -24,6 +24,10 @@
   let host = null;
   let shadow = null;
   let dragging = null;
+  const maskDefaults = { width: 240, height: 144, angle: 0, scaleX: 1,
+    scaleY: 1, skewX: 0, skewY: 0, color: "#4ea1ff", opacity: 0.6 };
+  const masks = new Map();
+  let activeMask = null;
 
   function defaultTransform() {
     return { ...DEFAULT_TRANSFORM };
@@ -83,7 +87,8 @@
         `${sel}, ${sel}:fullscreen, ${sel}:-webkit-full-screen, ${sel}:-moz-full-screen { transform: ${css} !important; transform-origin: 50% 50% !important; }`
       );
     }
-    tag.textContent = rules.join("\n");
+    const css = rules.join("\n");
+    if (tag.textContent !== css) tag.textContent = css;
   }
 
   function rememberOriginal(el) {
@@ -264,11 +269,51 @@
         }
         input:focus { border-color: #60a5fa; }
         .unit { font-size: 12px; color: #94a3b8; }
+        .banner button { pointer-events: auto; margin-left: 8px; }
+        .mask {
+          position: fixed; z-index: 0; pointer-events: auto;
+          cursor: grab; touch-action: none; user-select: none;
+          transform-origin: center;
+        }
+        .mask[data-active] { outline: 2px dashed #fff; }
+        .mask:active { cursor: grabbing; }
+        #maskPanel { top: auto; bottom: 16px; z-index: 4;
+          width: min(320px, calc(100vw - 32px)); max-height: 80vh; overflow: auto;
+          display: block; }
+        #maskPanel[hidden] { display: none; }
+        #maskPanel .head { cursor: default; }
+        .mask-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+        .mask-grid label { display: grid; gap: 4px; font-size: 12px; }
+        .mask-grid input { width: 100%; }
+        .mask-grid input[type=color] { padding: 2px; }
         .hint { margin-top: 8px; font-size: 11px; color: #64748b; line-height: 1.4; }
       </style>
       <div class="overlay hover" id="hoverBox"></div>
       <div class="overlay selected" id="selectedBox"></div>
-      <div class="banner" id="banner">点击页面元素以选中 · Esc 取消</div>
+      <div class="banner" id="banner">点击页面元素以选中 · Esc 取消
+        <button id="btnAddMask" type="button">添加矩形遮罩</button>
+      </div>
+      <section class="panel" id="maskPanel" aria-label="矩形遮罩设置" hidden>
+        <div class="head">
+          <h1>矩形遮罩</h1>
+          <button id="btnHideMaskPanel" type="button">收起</button>
+        </div>
+        <div class="body">
+          <div class="row mask-grid">
+            <label>宽度 (px)<input data-mask="width" type="number" min="8" step="1"></label>
+            <label>高度 (px)<input data-mask="height" type="number" min="8" step="1"></label>
+            <label>旋转 (°)<input data-mask="angle" type="number" step="any"></label>
+            <label>透明度 (0–1)<input data-mask="opacity" type="number" min="0" max="1" step="0.05"></label>
+            <label>水平缩放<input data-mask="scaleX" type="number" step="any"></label>
+            <label>垂直缩放<input data-mask="scaleY" type="number" step="any"></label>
+            <label>水平倾斜 (°)<input data-mask="skewX" type="number" step="any"></label>
+            <label>垂直倾斜 (°)<input data-mask="skewY" type="number" step="any"></label>
+            <label>颜色<input data-mask="color" type="color"></label>
+            <div class="controls"><button id="btnDeleteMask" type="button">删除遮罩</button></div>
+          </div>
+          <div class="hint">拖动移动 · 缩放填负数可翻转 · 双击删除</div>
+        </div>
+      </section>
       <div class="panel" id="panel">
         <div class="head" id="dragHandle">
           <h1>元素变换</h1>
@@ -315,13 +360,131 @@
     `;
     (document.documentElement || document.body).appendChild(host);
     bindUi();
+    for (const mask of masks.keys()) shadow.appendChild(mask);
+    syncMaskPanel();
   }
 
   function $(id) {
     return shadow.getElementById(id);
   }
 
+  function renderMask(mask, settings) {
+    mask.style.left = `${settings.x}px`;
+    mask.style.top = `${settings.y}px`;
+    mask.style.width = `${settings.width}px`;
+    mask.style.height = `${settings.height}px`;
+    const alpha = Math.round(settings.opacity * 255).toString(16).padStart(2, "0");
+    mask.style.backgroundColor = settings.color + alpha;
+    mask.style.transform =
+      `rotate(${settings.angle}deg) skewX(${settings.skewX}deg) scale(${settings.scaleX}, ${settings.scaleY}) skewY(${settings.skewY}deg)`;
+  }
+
+  function syncMaskPanel() {
+    const settings = masks.get(activeMask);
+    $("maskPanel").hidden = !settings;
+    for (const mask of masks.keys()) mask.toggleAttribute("data-active", mask === activeMask);
+    if (!settings) return;
+    for (const input of shadow.querySelectorAll("[data-mask]")) {
+      input.value = settings[input.dataset.mask];
+    }
+  }
+
+  function removeMask(mask) {
+    if (!masks.delete(mask)) return;
+    mask.remove();
+    if (activeMask === mask) activeMask = null;
+    syncMaskPanel();
+  }
+
+  function addMask() {
+    exitPickMode();
+    try {
+      chrome.runtime.sendMessage({ type: "et-frame-selected" })?.catch(() => {});
+    } catch (_) { /* extension may have been reloaded */ }
+    const mask = document.createElement("div");
+    mask.className = "mask";
+    mask.tabIndex = 0;
+    mask.setAttribute("role", "button");
+    mask.setAttribute("aria-label", "编辑矩形遮罩，双击删除");
+    const settings = {
+      ...maskDefaults,
+      x: Math.max(0, (window.innerWidth - maskDefaults.width) / 2),
+      y: Math.max(0, (window.innerHeight - maskDefaults.height) / 2),
+    };
+    let drag = null;
+    const edit = () => {
+      if (activeMask === mask) return;
+      activeMask = mask;
+      syncMaskPanel();
+    };
+    mask.addEventListener("pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0) return;
+      edit();
+      drag = { pointer: event.pointerId, x: event.clientX - settings.x, y: event.clientY - settings.y };
+      mask.setPointerCapture(event.pointerId);
+      event.stopPropagation();
+    });
+    mask.addEventListener("pointermove", (event) => {
+      if (drag?.pointer !== event.pointerId) return;
+      settings.x = event.clientX - drag.x;
+      settings.y = event.clientY - drag.y;
+      renderMask(mask, settings);
+      event.stopPropagation();
+    });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      mask.addEventListener(type, (event) => {
+        if (drag?.pointer === event.pointerId) drag = null;
+      });
+    }
+    mask.addEventListener("click", (event) => event.stopPropagation());
+    mask.addEventListener("dblclick", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      removeMask(mask);
+    });
+    mask.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        edit();
+        $("maskPanel").querySelector("input").focus();
+      }
+    });
+    masks.set(mask, settings);
+    shadow.appendChild(mask);
+    renderMask(mask, settings);
+    edit();
+  }
+
   function bindUi() {
+    $("btnAddMask").hidden = window !== window.top;
+    $("btnAddMask").addEventListener("click", addMask);
+    $("btnHideMaskPanel").addEventListener("click", () => {
+      activeMask?.focus();
+      activeMask = null;
+      syncMaskPanel();
+    });
+    $("btnDeleteMask").addEventListener("click", () => removeMask(activeMask));
+    for (const input of shadow.querySelectorAll("[data-mask]")) {
+      const updateMaskInput = (commit) => {
+        const settings = masks.get(activeMask);
+        if (!settings) return;
+        const key = input.dataset.mask;
+        let value = key === "color" ? input.value : input.valueAsNumber;
+        if (key === "opacity") value = Math.max(0, Math.min(1, value));
+        if (key === "width" || key === "height") value = Math.max(8, value);
+        if (key === "scaleX" || key === "scaleY") {
+          value = Math.sign(value || settings[key]) * Math.max(0.05, Math.min(10, Math.abs(value)));
+        }
+        if (key === "skewX" || key === "skewY") value = Math.max(-89, Math.min(89, value));
+        if (key === "color" || Number.isFinite(value)) {
+          settings[key] = value;
+          renderMask(activeMask, settings);
+        }
+        if (commit) input.value = settings[key];
+      };
+      input.addEventListener("input", () => updateMaskInput(false));
+      input.addEventListener("change", () => updateMaskInput(true));
+    }
     $("btnClose").addEventListener("click", () => {
       exitPickMode();
       hidePanel();
@@ -606,12 +769,15 @@
 
   let observerTimer = 0;
   const observer = new MutationObserver(() => {
-    if (host && selected && !document.documentElement.contains(host)) {
+    if (host && (selected || masks.size || pickMode) && !document.documentElement.contains(host)) {
       host = null;
       shadow = null;
       ensureUi();
-      showPanel();
-      syncPanelValues();
+      if (selected) {
+        showPanel();
+        syncPanelValues();
+      }
+      if (pickMode) enterPickMode();
     }
     window.clearTimeout(observerTimer);
     observerTimer = window.setTimeout(() => {
