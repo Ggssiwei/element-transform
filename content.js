@@ -277,6 +277,17 @@
         }
         .mask[data-active] { outline: 2px dashed #fff; }
         .mask:active { cursor: grabbing; }
+        .mask-corner {
+          position: absolute; width: 14px; height: 14px; pointer-events: auto;
+        }
+        .mask-corner::after {
+          content: ""; position: absolute; inset: 3px; border-radius: 2px;
+          background: #fff; border: 1px solid #315390; visibility: hidden;
+          pointer-events: none;
+        }
+        .mask:hover .mask-corner::after, .mask[data-active] .mask-corner::after {
+          visibility: visible;
+        }
         #maskPanel { top: auto; bottom: 16px; z-index: 4;
           width: min(320px, calc(100vw - 32px)); max-height: 80vh; overflow: auto;
           display: block; }
@@ -377,6 +388,20 @@
     mask.style.backgroundColor = settings.color + alpha;
     mask.style.transform =
       `rotate(${settings.angle}deg) skewX(${settings.skewX}deg) scale(${settings.scaleX}, ${settings.scaleY}) skewY(${settings.skewY}deg)`;
+    if (mask.dataset.handleTransform !== mask.style.transform) {
+      mask.dataset.handleTransform = mask.style.transform;
+      const matrix = new DOMMatrixReadOnly(getComputedStyle(mask).transform);
+      for (const handle of mask.children) {
+        const corner = handle.dataset.corner;
+        const direction = matrix.transformPoint(new DOMPoint(
+          corner.includes("w") ? -1 : 1,
+          corner.includes("n") ? -1 : 1,
+        ));
+        const octant = ((Math.round(Math.atan2(direction.y, direction.x) / (Math.PI / 4)) % 4) + 4) % 4;
+        handle.style.cursor = ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"][octant];
+        handle.style.transform = `translate(-50%, -50%) ${matrix.inverse()}`;
+      }
+    }
   }
 
   function syncMaskPanel() {
@@ -411,6 +436,15 @@
       x: Math.max(0, (window.innerWidth - maskDefaults.width) / 2),
       y: Math.max(0, (window.innerHeight - maskDefaults.height) / 2),
     };
+    for (const [left, top] of [[true, true], [false, true], [false, false], [true, false]]) {
+      const handle = document.createElement("span");
+      handle.className = "mask-corner";
+      handle.dataset.corner = (top ? "n" : "s") + (left ? "w" : "e");
+      handle.setAttribute("aria-hidden", "true");
+      handle.style.left = left ? "0%" : "100%";
+      handle.style.top = top ? "0%" : "100%";
+      mask.appendChild(handle);
+    }
     let drag = null;
     const edit = () => {
       if (activeMask === mask) return;
@@ -421,26 +455,65 @@
       if (!event.isPrimary || event.button !== 0) return;
       edit();
       drag = { pointer: event.pointerId, x: event.clientX - settings.x, y: event.clientY - settings.y };
+      const corner = event.target.dataset.corner;
+      if (corner) {
+        event.preventDefault();
+        const matrix = new DOMMatrixReadOnly(getComputedStyle(mask).transform);
+        drag.resize = {
+          matrix, inverse: matrix.inverse(),
+          sx: corner.includes("w") ? -1 : 1,
+          sy: corner.includes("n") ? -1 : 1,
+          startX: event.clientX, startY: event.clientY,
+          ...settings,
+        };
+      }
+      const controller = new AbortController();
+      drag.controller = controller;
+      const options = { capture: true, signal: controller.signal };
+      window.addEventListener("pointermove", updateDrag, options);
+      window.addEventListener("pointerup", finishDrag, options);
+      window.addEventListener("pointercancel", finishDrag, options);
       mask.setPointerCapture(event.pointerId);
       event.stopPropagation();
     });
-    mask.addEventListener("pointermove", (event) => {
+    const updateDrag = (event) => {
       if (drag?.pointer !== event.pointerId) return;
-      settings.x = event.clientX - drag.x;
-      settings.y = event.clientY - drag.y;
+      if (drag.resize) {
+        const r = drag.resize;
+        const delta = r.inverse.transformPoint(new DOMPoint(event.clientX - r.startX, event.clientY - r.startY));
+        settings.width = Math.max(8, Math.round(r.width + r.sx * delta.x));
+        settings.height = Math.max(8, Math.round(r.height + r.sy * delta.y));
+        const dw = settings.width - r.width;
+        const dh = settings.height - r.height;
+        // Compensate for the change in center so the opposite corner stays put.
+        const shift = r.matrix.transformPoint(new DOMPoint(r.sx * dw / 2, r.sy * dh / 2));
+        settings.x = r.x + shift.x - dw / 2;
+        settings.y = r.y + shift.y - dh / 2;
+        if (activeMask === mask) {
+          shadow.querySelector('[data-mask="width"]').value = settings.width;
+          shadow.querySelector('[data-mask="height"]').value = settings.height;
+        }
+      } else {
+        settings.x = event.clientX - drag.x;
+        settings.y = event.clientY - drag.y;
+      }
       renderMask(mask, settings);
       event.stopPropagation();
-    });
-    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
-      mask.addEventListener(type, (event) => {
-        if (drag?.pointer === event.pointerId) drag = null;
-      });
-    }
+    };
+    const finishDrag = (event) => {
+      if (drag?.pointer !== event.pointerId) return;
+      const resize = drag.resize;
+      if (event.type === "pointerup" && resize &&
+          (event.clientX !== resize.startX || event.clientY !== resize.startY)) updateDrag(event);
+      drag.controller.abort();
+      drag = null;
+    };
+    mask.addEventListener("lostpointercapture", finishDrag);
     mask.addEventListener("click", (event) => event.stopPropagation());
     mask.addEventListener("dblclick", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      removeMask(mask);
+      if (!event.target.closest(".mask-corner")) removeMask(mask);
     });
     mask.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
